@@ -1,6 +1,0 @@
-{
-  "name": "SillyDroid",
-  "description": "二次元视觉小说风手机版 SillyTavern AI 角色扮演与世界书编排客户端",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
