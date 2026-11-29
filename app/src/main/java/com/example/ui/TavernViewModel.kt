@@ -1429,20 +1429,100 @@ class TavernViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun deletePromptBlock(blockId: String) {
+        val current = activePreset.value
+        val updated = current.promptBlocks.filterNot { it.id == blockId }
+        if (updated.size == current.promptBlocks.size) return
+        viewModelScope.launch {
+            repository.upsertPreset(
+                current.copy(promptBlocksJson = PromptBlock.listToJson(updated))
+            )
+            showToast("已删除该提示词积木")
+        }
+    }
+
+    fun deletePreset(presetId: String) {
+        viewModelScope.launch {
+            val all = repository.getAllPresetsOnce()
+            if (all.size <= 1) {
+                showToast("至少需要保留一个预设方案")
+                return@launch
+            }
+            val target = all.find { it.id == presetId } ?: return@launch
+            repository.deletePreset(presetId)
+            if (target.isActive) {
+                val fallback = all.firstOrNull { it.id != presetId }
+                if (fallback != null) {
+                    repository.setActivePreset(fallback.id)
+                }
+            }
+            showToast("已删除预设：${target.name}")
+        }
+    }
+
     fun importPresetFromUri(context: Context, uri: Uri) {
         viewModelScope.launch {
             try {
                 val jsonStr = context.contentResolver.openInputStream(uri)?.use {
                     String(it.readBytes(), Charsets.UTF_8)
                 } ?: throw IllegalArgumentException("无法读取预设文件")
-                val imported = TavernCardCodec.parsePresetJson(jsonStr)
-                repository.upsertPreset(imported)
-                repository.setActivePreset(imported.id)
-                showToast("已导入并激活预设：${imported.name}")
+
+                val fileDisplayName = resolvePresetFileName(context, uri)
+                val imported = TavernCardCodec.parsePresetJson(jsonStr, fallbackName = fileDisplayName)
+
+                // Deduplicate against existing presets (same name or identical normalized blocks)
+                // so importing the same preset multiple times updates in-place instead of duplicating
+                val existingList = repository.getAllPresetsOnce()
+                val normalizedName = imported.name.trim().lowercase()
+                val duplicates = existingList.filter { existing ->
+                    existing.name.trim().lowercase() == normalizedName ||
+                        existing.promptBlocksJson == imported.promptBlocksJson
+                }
+
+                if (duplicates.isNotEmpty()) {
+                    val primary = duplicates.first()
+                    val merged = imported.copy(id = primary.id, isActive = true)
+                    repository.upsertPreset(merged)
+                    // Clean up any redundant duplicate rows previously imported
+                    duplicates.drop(1).forEach { extra ->
+                        repository.deletePreset(extra.id)
+                    }
+                    repository.setActivePreset(merged.id)
+                    val cleanedExtraCount = duplicates.size - 1
+                    val suffix = if (cleanedExtraCount > 0) "（已自动清理 $cleanedExtraCount 个重复项）" else ""
+                    showToast("已更新并激活预设：${merged.name}$suffix")
+                } else {
+                    repository.upsertPreset(imported)
+                    repository.setActivePreset(imported.id)
+                    showToast("已导入并激活预设：${imported.name}")
+                }
             } catch (e: Exception) {
                 showToast("预设导入失败：${e.localizedMessage}")
             }
         }
+    }
+
+    private fun resolvePresetFileName(context: Context, uri: Uri): String? {
+        val rawName = try {
+            context.contentResolver.query(
+                uri,
+                arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        } catch (_: Exception) {
+            null
+        } ?: uri.lastPathSegment?.substringAfterLast('/')
+
+        return rawName
+            ?.trim()
+            ?.removeSuffix(".json")
+            ?.removeSuffix(".JSON")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
     }
 
     fun exportActivePresetToUri(context: Context, destUri: Uri) {

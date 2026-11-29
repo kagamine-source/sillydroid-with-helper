@@ -3,6 +3,7 @@ package com.example.util
 import android.util.Base64
 import com.example.data.CharacterCardEntity
 import com.example.data.PromptBlock
+import com.example.data.PromptBlockType
 import com.example.data.PromptPresetEntity
 import com.example.data.WorldInfoEntryEntity
 import com.example.data.WorldInfoPosition
@@ -420,15 +421,30 @@ object TavernCardCodec {
         }.toString(2)
     }
 
-    fun parsePresetJson(jsonString: String): PromptPresetEntity {
+    fun parsePresetJson(
+        jsonString: String,
+        fallbackName: String? = null
+    ): PromptPresetEntity {
         val obj = JSONObject(jsonString)
-        val blocksArr = obj.optJSONArray("prompts")
-        val blocksJson = blocksArr?.toString()
-            ?: PromptBlock.listToJson(com.example.data.SeedData.defaultPromptBlocks())
+        val parsedBlocks = parseNormalizedPresetBlocks(obj)
+        val blocksJson = PromptBlock.listToJson(
+            if (parsedBlocks.isNotEmpty()) parsedBlocks else com.example.data.SeedData.defaultPromptBlocks()
+        )
+
+        val resolvedName = obj.optString("name", "")
+            .trim()
+            .ifBlank { fallbackName?.trim().orEmpty() }
+            .ifBlank { "导入预设方案" }
+
+        val repPenalty = when {
+            obj.has("repetition_penalty") -> obj.optDouble("repetition_penalty", 1.08)
+            obj.has("rep_pen") -> obj.optDouble("rep_pen", 1.08)
+            else -> 1.08
+        }
 
         return PromptPresetEntity(
             id = "preset_${System.currentTimeMillis()}",
-            name = obj.optString("name", "导入预设方案").ifBlank { "导入预设方案" },
+            name = resolvedName,
             description = obj.optString("description", "从外部 JSON 导入的 SillyTavern 预设"),
             isActive = true,
             temperature = obj.optDouble("temperature", 0.92).toFloat().coerceIn(0.1f, 2.0f),
@@ -436,12 +452,185 @@ object TavernCardCodec {
             topK = obj.optInt("top_k", 40).coerceIn(1, 200),
             maxContextTokens = obj.optInt("openai_max_context", 8192).coerceIn(1024, 65536),
             maxResponseTokens = obj.optInt("openai_max_tokens", 600).coerceIn(64, 4096),
-            repetitionPenalty = obj.optDouble("repetition_penalty", 1.08).toFloat().coerceIn(1.0f, 2.0f),
+            repetitionPenalty = repPenalty.toFloat().coerceIn(1.0f, 2.0f),
             wiScanDepth = obj.optInt("wi_scan_depth", 5).coerceIn(1, 20),
             authorsNote = obj.optString("authors_note", ""),
             authorsNoteDepth = obj.optInt("authors_note_depth", 2).coerceIn(0, 10),
             promptBlocksJson = blocksJson
         )
+    }
+
+    /**
+     * Normalizes both SillyDroid native presets (`prompts` with `type`/`id`) and
+     * standard SillyTavern Chat Completion presets (`prompts` + `prompt_order`),
+     * honoring `prompt_order` enabled states and deduplicating blocks/markers so
+     * re-importing or importing complex community presets never produces duplicate prompts.
+     */
+    private fun parseNormalizedPresetBlocks(root: JSONObject): List<PromptBlock> {
+        val promptsArr = root.optJSONArray("prompts") ?: return emptyList()
+        if (promptsArr.length() == 0) return emptyList()
+
+        // Detect SillyDroid native preset JSON (items carry explicit `type` matching PromptBlockType)
+        val firstObj = promptsArr.optJSONObject(0)
+        val isNativeFormat = firstObj != null &&
+            firstObj.has("type") &&
+            !root.has("prompt_order")
+
+        if (isNativeFormat) {
+            val nativeBlocks = (0 until promptsArr.length()).mapNotNull { idx ->
+                promptsArr.optJSONObject(idx)?.let { PromptBlock.fromJson(it, fallbackIndex = idx) }
+            }
+            return ensureEssentialMarkers(PromptBlock.deduplicate(nativeBlocks))
+        }
+
+        // Standard SillyTavern Chat Completion Preset format (`prompts` + optional `prompt_order`)
+        val promptDefById = LinkedHashMap<String, JSONObject>()
+        for (i in 0 until promptsArr.length()) {
+            val p = promptsArr.optJSONObject(i) ?: continue
+            val ident = p.optString("identifier", "").ifBlank { p.optString("id", "st_prompt_$i") }
+            // Keep latest definition if a preset JSON itself has duplicate identifiers
+            promptDefById[ident] = p
+        }
+
+        val selectedOrderArr = selectBestSillyTavernPromptOrder(root.optJSONArray("prompt_order"))
+        val orderedBlocks = mutableListOf<PromptBlock>()
+        val consumedIds = HashSet<String>()
+
+        fun convertSillyTavernPrompt(ident: String, p: JSONObject, enabledOverride: Boolean?, idx: Int): PromptBlock? {
+            val isMarker = p.optBoolean("marker", p.optBoolean("isMarker", false))
+            val mappedType = PromptBlock.mapSillyTavernIdentifierToType(ident, isMarker) ?: return null
+            val enabled = enabledOverride ?: p.optBoolean("enabled", true)
+            val content = p.optString("content", "")
+            // Skip completely empty non-marker placeholder prompts unless they are standard main/jailbreak slots
+            if (!isMarker &&
+                mappedType == PromptBlockType.CUSTOM_PROMPT &&
+                content.isBlank() &&
+                !enabled
+            ) {
+                return null
+            }
+            val title = p.optString("name", "").ifBlank { p.optString("title", "") }.ifBlank {
+                when (mappedType) {
+                    PromptBlockType.MAIN_SYSTEM -> "主系统指令 (Main Prompt)"
+                    PromptBlockType.WORLD_INFO_BEFORE -> "世界书 · 角色设定前"
+                    PromptBlockType.CHAR_DEFINITIONS -> "角色核心设定"
+                    PromptBlockType.USER_PERSONA -> "玩家人设"
+                    PromptBlockType.WORLD_INFO_AFTER -> "世界书 · 角色设定后"
+                    PromptBlockType.EXAMPLES_DIALOGUE -> "对话示例"
+                    PromptBlockType.AUTHORS_NOTE -> "作者注释"
+                    PromptBlockType.CHAT_HISTORY -> "对话历史"
+                    PromptBlockType.POST_HISTORY_JAILBREAK -> "后置指令 (PHI / Jailbreak)"
+                    PromptBlockType.CUSTOM_PROMPT -> "自定义提示词 #${idx + 1}"
+                }
+            }
+            val role = p.optString("role", "system").lowercase().let {
+                if (it in setOf("system", "user", "assistant")) it else "system"
+            }
+            return PromptBlock(
+                id = ident,
+                title = title,
+                type = mappedType,
+                role = role,
+                enabled = enabled,
+                content = content,
+                isMarker = isMarker || mappedType != PromptBlockType.MAIN_SYSTEM &&
+                    mappedType != PromptBlockType.POST_HISTORY_JAILBREAK &&
+                    mappedType != PromptBlockType.CUSTOM_PROMPT
+            )
+        }
+
+        if (selectedOrderArr != null && selectedOrderArr.length() > 0) {
+            for (i in 0 until selectedOrderArr.length()) {
+                val entry = selectedOrderArr.optJSONObject(i) ?: continue
+                val ident = entry.optString("identifier", "").trim()
+                if (ident.isEmpty() || !consumedIds.add(ident)) continue
+                val defObj = promptDefById[ident]
+                val enabled = entry.optBoolean("enabled", true)
+                if (defObj != null) {
+                    convertSillyTavernPrompt(ident, defObj, enabled, i)?.let { orderedBlocks.add(it) }
+                } else {
+                    // Built-in marker referenced only in prompt_order
+                    val mapped = PromptBlock.mapSillyTavernIdentifierToType(ident, isMarker = true)
+                    if (mapped != null) {
+                        orderedBlocks.add(
+                            PromptBlock(
+                                id = ident,
+                                title = ident,
+                                type = mapped,
+                                role = "system",
+                                enabled = enabled,
+                                content = "",
+                                isMarker = true
+                            )
+                        )
+                    }
+                }
+            }
+            // Append remaining unplaced prompts as disabled so user can opt-in without duplicating active prompts
+            var extraIdx = orderedBlocks.size
+            for ((ident, defObj) in promptDefById) {
+                if (!consumedIds.add(ident)) continue
+                convertSillyTavernPrompt(ident, defObj, enabledOverride = false, idx = extraIdx++)?.let {
+                    orderedBlocks.add(it)
+                }
+            }
+        } else {
+            var idx = 0
+            for ((ident, defObj) in promptDefById) {
+                convertSillyTavernPrompt(ident, defObj, enabledOverride = null, idx = idx++)?.let {
+                    orderedBlocks.add(it)
+                }
+            }
+        }
+
+        return ensureEssentialMarkers(PromptBlock.deduplicate(orderedBlocks))
+    }
+
+    private fun selectBestSillyTavernPromptOrder(promptOrderArr: JSONArray?): JSONArray? {
+        if (promptOrderArr == null || promptOrderArr.length() == 0) return null
+        // SillyTavern stores active custom order under character_id 100001 (fallback 100000)
+        var fallbackOrder: JSONArray? = null
+        for (i in 0 until promptOrderArr.length()) {
+            val item = promptOrderArr.optJSONObject(i) ?: continue
+            val order = item.optJSONArray("order") ?: continue
+            if (order.length() == 0) continue
+            if (item.optInt("character_id", -1) == 100001) {
+                return order
+            }
+            fallbackOrder = order
+        }
+        return fallbackOrder
+    }
+
+    private fun ensureEssentialMarkers(blocks: List<PromptBlock>): List<PromptBlock> {
+        val result = blocks.toMutableList()
+        if (result.none { it.type == PromptBlockType.CHAR_DEFINITIONS }) {
+            result.add(
+                PromptBlock(
+                    id = "charDescription",
+                    title = "角色核心设定",
+                    type = PromptBlockType.CHAR_DEFINITIONS,
+                    role = "system",
+                    enabled = true,
+                    content = "",
+                    isMarker = true
+                )
+            )
+        }
+        if (result.none { it.type == PromptBlockType.CHAT_HISTORY }) {
+            result.add(
+                PromptBlock(
+                    id = "chatHistory",
+                    title = "对话历史",
+                    type = PromptBlockType.CHAT_HISTORY,
+                    role = "system",
+                    enabled = true,
+                    content = "",
+                    isMarker = true
+                )
+            )
+        }
+        return result
     }
 
     private fun parseSingleWorldInfoJson(

@@ -45,27 +45,102 @@ data class PromptBlock(
     }
 
     companion object {
-        fun fromJson(obj: JSONObject): PromptBlock {
-            val typeStr = obj.optString("type", PromptBlockType.CUSTOM_PROMPT.name)
-            val parsedType = try {
-                PromptBlockType.valueOf(typeStr)
-            } catch (_: Exception) {
-                PromptBlockType.CUSTOM_PROMPT
+        private val SINGLETON_MARKER_TYPES = setOf(
+            PromptBlockType.WORLD_INFO_BEFORE,
+            PromptBlockType.CHAR_DEFINITIONS,
+            PromptBlockType.USER_PERSONA,
+            PromptBlockType.WORLD_INFO_AFTER,
+            PromptBlockType.EXAMPLES_DIALOGUE,
+            PromptBlockType.AUTHORS_NOTE,
+            PromptBlockType.CHAT_HISTORY
+        )
+
+        fun mapSillyTavernIdentifierToType(identifier: String, isMarker: Boolean): PromptBlockType? {
+            return when (identifier.trim().lowercase()) {
+                "main", "main_system" -> PromptBlockType.MAIN_SYSTEM
+                "worldinfobefore", "world_info_before" -> PromptBlockType.WORLD_INFO_BEFORE
+                "chardescription", "char_definitions" -> PromptBlockType.CHAR_DEFINITIONS
+                // SillyDroid's CHAR_DEFINITIONS already combines description + personality + scenario
+                "charpersonality", "scenario" -> null
+                "personadescription", "user_persona" -> PromptBlockType.USER_PERSONA
+                "worldinfoafter", "world_info_after" -> PromptBlockType.WORLD_INFO_AFTER
+                "dialogueexamples", "examples_dialogue" -> PromptBlockType.EXAMPLES_DIALOGUE
+                "authorsnote", "authornote", "authors_note" -> PromptBlockType.AUTHORS_NOTE
+                "chathistory", "chat_history" -> PromptBlockType.CHAT_HISTORY
+                "jailbreak", "post_history_jailbreak" -> PromptBlockType.POST_HISTORY_JAILBREAK
+                else -> if (isMarker) null else PromptBlockType.CUSTOM_PROMPT
             }
+        }
+
+        fun fromJson(obj: JSONObject, fallbackIndex: Int = 0): PromptBlock {
+            val rawId = obj.optString("id", "").ifBlank {
+                obj.optString("identifier", "")
+            }.ifBlank { "block_$fallbackIndex" }
+
+            val rawMarker = if (obj.has("isMarker")) {
+                obj.optBoolean("isMarker", false)
+            } else {
+                obj.optBoolean("marker", false)
+            }
+
+            val typeStr = obj.optString("type", "")
+            val parsedType = if (typeStr.isNotBlank()) {
+                try {
+                    PromptBlockType.valueOf(typeStr)
+                } catch (_: Exception) {
+                    mapSillyTavernIdentifierToType(rawId, rawMarker) ?: PromptBlockType.CUSTOM_PROMPT
+                }
+            } else {
+                mapSillyTavernIdentifierToType(rawId, rawMarker) ?: PromptBlockType.CUSTOM_PROMPT
+            }
+
+            val rawTitle = obj.optString("title", "").ifBlank {
+                obj.optString("name", "")
+            }.ifBlank {
+                when (parsedType) {
+                    PromptBlockType.MAIN_SYSTEM -> "主系统指令 (Main Prompt)"
+                    PromptBlockType.WORLD_INFO_BEFORE -> "世界书 · 角色设定前"
+                    PromptBlockType.CHAR_DEFINITIONS -> "角色核心设定"
+                    PromptBlockType.USER_PERSONA -> "玩家人设"
+                    PromptBlockType.WORLD_INFO_AFTER -> "世界书 · 角色设定后"
+                    PromptBlockType.EXAMPLES_DIALOGUE -> "对话示例"
+                    PromptBlockType.AUTHORS_NOTE -> "作者注释"
+                    PromptBlockType.CHAT_HISTORY -> "对话历史"
+                    PromptBlockType.POST_HISTORY_JAILBREAK -> "后置指令 (PHI / Jailbreak)"
+                    PromptBlockType.CUSTOM_PROMPT -> "提示词模块 #${fallbackIndex + 1}"
+                }
+            }
+
+            val resolvedIsMarker = rawMarker || parsedType in SINGLETON_MARKER_TYPES
+            val role = obj.optString("role", "system").ifBlank { "system" }
+
             return PromptBlock(
-                id = obj.optString("id", "block_${System.nanoTime()}"),
-                title = obj.optString("title", "提示词模块"),
+                id = rawId,
+                title = rawTitle,
                 type = parsedType,
-                role = obj.optString("role", "system"),
+                role = role,
                 enabled = obj.optBoolean("enabled", true),
                 content = obj.optString("content", ""),
-                isMarker = obj.optBoolean("isMarker", false)
+                isMarker = resolvedIsMarker
             )
+        }
+
+        fun deduplicate(blocks: List<PromptBlock>): List<PromptBlock> {
+            val seenIds = HashSet<String>()
+            val seenSingletons = HashSet<PromptBlockType>()
+            val result = ArrayList<PromptBlock>(blocks.size)
+            for (block in blocks) {
+                val normalizedId = block.id.trim().lowercase()
+                if (normalizedId.isNotEmpty() && !seenIds.add(normalizedId)) continue
+                if (block.type in SINGLETON_MARKER_TYPES && !seenSingletons.add(block.type)) continue
+                result.add(block)
+            }
+            return result
         }
 
         fun listToJson(blocks: List<PromptBlock>): String {
             val arr = JSONArray()
-            blocks.forEach { arr.put(it.toJson()) }
+            deduplicate(blocks).forEach { arr.put(it.toJson()) }
             return arr.toString()
         }
 
@@ -73,9 +148,20 @@ data class PromptBlock(
             if (json.isBlank()) return emptyList()
             return try {
                 val arr = JSONArray(json)
-                (0 until arr.length()).mapNotNull { idx ->
-                    arr.optJSONObject(idx)?.let { fromJson(it) }
+                val parsed = (0 until arr.length()).mapNotNull { idx ->
+                    val item = arr.optJSONObject(idx) ?: return@mapNotNull null
+                    val rawId = item.optString("id", "").ifBlank { item.optString("identifier", "") }
+                    val isMarker = if (item.has("isMarker")) item.optBoolean("isMarker", false) else item.optBoolean("marker", false)
+                    // Skip redundant ST charPersonality/scenario markers when reading legacy raw JSON
+                    if (item.optString("type", "").isBlank() &&
+                        rawId.lowercase() in setOf("charpersonality", "scenario") &&
+                        isMarker
+                    ) {
+                        return@mapNotNull null
+                    }
+                    fromJson(item, fallbackIndex = idx)
                 }
+                deduplicate(parsed)
             } catch (_: Exception) {
                 emptyList()
             }

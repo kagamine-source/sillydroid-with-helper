@@ -66,6 +66,9 @@ interface TavernDao {
     @Query("UPDATE prompt_presets SET isActive = CASE WHEN id = :activeId THEN 1 ELSE 0 END")
     suspend fun setActivePreset(activeId: String)
 
+    @Query("DELETE FROM prompt_presets WHERE id = :id")
+    suspend fun deletePreset(id: String)
+
     @Query("DELETE FROM prompt_presets")
     suspend fun deleteAllPresets()
 

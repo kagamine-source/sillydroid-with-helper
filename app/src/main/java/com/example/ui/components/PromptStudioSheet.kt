@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FileUpload
@@ -63,8 +64,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.PromptBlock
+import com.example.data.PromptBlockType
 import com.example.data.PromptPresetEntity
 import com.example.ui.theme.AstralViolet
+import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.CyberCyan
 import com.example.ui.theme.DialogueBorderGlow
 import com.example.ui.theme.EmeraldActive
@@ -84,9 +87,11 @@ fun PromptStudioBottomSheet(
     presets: List<PromptPresetEntity>,
     activePreset: PromptPresetEntity,
     onSelectPreset: (String) -> Unit,
+    onDeletePreset: (String) -> Unit,
     onMoveBlock: (Int, Int) -> Unit,
     onToggleBlock: (String) -> Unit,
     onUpdateBlockContent: (String, String, String, String) -> Unit,
+    onDeleteBlock: (String) -> Unit,
     onAddCustomBlock: (String, String, String) -> Unit,
     onUpdateSamplers: (Float, Float, Int, Int, Int, Float, Int) -> Unit,
     onInspectPrompt: () -> Unit,
@@ -219,6 +224,20 @@ fun PromptStudioBottomSheet(
                             Spacer(modifier = Modifier.width(4.dp))
                             Text("导出当前预设", color = TextPrimarySnow, fontSize = 12.sp)
                         }
+
+                        if (presets.size > 1) {
+                            OutlinedButton(
+                                onClick = { onDeletePreset(activePreset.id) },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, DialogueBorderGlow),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.testTag("delete_active_preset_btn")
+                            ) {
+                                Icon(Icons.Default.DeleteOutline, contentDescription = "删除当前预设", tint = CrimsonAlert, modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("删除预设", color = CrimsonAlert, fontSize = 12.sp)
+                            }
+                        }
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
@@ -281,7 +300,7 @@ fun PromptStudioBottomSheet(
                                 }
                             }
 
-                            itemsIndexed(blocks, key = { _, b -> b.id }) { idx, block ->
+                            itemsIndexed(blocks, key = { idx, b -> "${b.id}_$idx" }) { idx, block ->
                                 PromptBlockItemRow(
                                     index = idx,
                                     totalCount = blocks.size,
@@ -293,6 +312,11 @@ fun PromptStudioBottomSheet(
                                         if (!block.isMarker) {
                                             editingBlock = block
                                         }
+                                    },
+                                    onDelete = if (block.type == PromptBlockType.CUSTOM_PROMPT) {
+                                        { onDeleteBlock(block.id) }
+                                    } else {
+                                        null
                                     }
                                 )
                             }
@@ -318,7 +342,8 @@ private fun PromptBlockItemRow(
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
     onToggle: () -> Unit,
-    onEdit: () -> Unit
+    onEdit: () -> Unit,
+    onDelete: (() -> Unit)? = null
 ) {
     GeometricSurface(
         backgroundColor = if (block.enabled) StageElevatedCard else Color(0xFF12141A),
@@ -400,6 +425,20 @@ private fun PromptBlockItemRow(
                             Icons.Default.Edit,
                             contentDescription = "编辑",
                             tint = TextSecondaryMist,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+
+                if (onDelete != null) {
+                    IconButton(
+                        onClick = onDelete,
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.DeleteOutline,
+                            contentDescription = "删除积木",
+                            tint = CrimsonAlert,
                             modifier = Modifier.size(16.dp)
                         )
                     }

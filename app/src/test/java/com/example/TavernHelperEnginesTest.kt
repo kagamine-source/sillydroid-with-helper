@@ -275,4 +275,51 @@ class TavernHelperEnginesTest {
         assertEquals(3, inlineSegments.size)
         assertTrue(inlineSegments[1] is DialogueSegment.HtmlWidget)
     }
+
+    @Test
+    fun presetImportRespectsPromptOrderAndAvoidsDuplicatePrompts() {
+        val stPresetJson = """
+            {
+              "temperature": 0.85,
+              "prompts": [
+                {"identifier": "main", "name": "Main Prompt", "role": "system", "content": "You are {{char}}.", "marker": false},
+                {"identifier": "charDescription", "name": "Char Description", "marker": true},
+                {"identifier": "charPersonality", "name": "Char Personality", "marker": true},
+                {"identifier": "scenario", "name": "Scenario", "marker": true},
+                {"identifier": "chatHistory", "name": "Chat History", "marker": true},
+                {"identifier": "disabled_extra", "name": "Disabled Extra", "role": "system", "content": "DO NOT INJECT", "marker": false},
+                {"identifier": "main", "name": "Main Prompt", "role": "system", "content": "You are {{char}}.", "marker": false}
+              ],
+              "prompt_order": [
+                {
+                  "character_id": 100001,
+                  "order": [
+                    {"identifier": "main", "enabled": true},
+                    {"identifier": "charDescription", "enabled": true},
+                    {"identifier": "charPersonality", "enabled": true},
+                    {"identifier": "scenario", "enabled": true},
+                    {"identifier": "chatHistory", "enabled": true},
+                    {"identifier": "disabled_extra", "enabled": false},
+                    {"identifier": "main", "enabled": true}
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = com.example.util.TavernCardCodec.parsePresetJson(stPresetJson, fallbackName = "Claude文风预设")
+        assertEquals("Claude文风预设", parsed.name)
+
+        val blocks = parsed.promptBlocks
+        assertEquals(1, blocks.count { it.id == "main" })
+        assertEquals(1, blocks.count { it.type == com.example.data.PromptBlockType.CHAR_DEFINITIONS })
+        assertEquals(1, blocks.count { it.type == com.example.data.PromptBlockType.CHAT_HISTORY })
+        val disabledExtra = blocks.find { it.id == "disabled_extra" }
+        assertTrue(disabledExtra == null || !disabledExtra.enabled)
+
+        // Exporting and re-importing produces identical normalized promptBlocksJson (no duplication)
+        val reexported = com.example.util.TavernCardCodec.exportPresetJson(parsed)
+        val reimported = com.example.util.TavernCardCodec.parsePresetJson(reexported)
+        assertEquals(parsed.promptBlocksJson, reimported.promptBlocksJson)
+    }
 }

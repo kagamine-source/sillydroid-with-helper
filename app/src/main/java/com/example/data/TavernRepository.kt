@@ -199,9 +199,13 @@ class TavernRepository(private val dao: TavernDao) {
 
     suspend fun deleteWorldInfo(id: String) = dao.deleteWorldInfo(id)
 
+    suspend fun getAllPresetsOnce(): List<PromptPresetEntity> = dao.getAllPresetsOnce()
+
     suspend fun upsertPreset(preset: PromptPresetEntity) = dao.upsertPreset(preset)
 
     suspend fun setActivePreset(id: String) = dao.setActivePreset(id)
+
+    suspend fun deletePreset(id: String) = dao.deletePreset(id)
 
     suspend fun upsertPersona(persona: UserPersona) = dao.upsertPersona(persona)
 

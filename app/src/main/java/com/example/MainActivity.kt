@@ -314,11 +314,13 @@ fun SillyDroidApp(
                         presets = presets,
                         activePreset = activePreset,
                         onSelectPreset = { viewModel.selectPreset(it) },
+                        onDeletePreset = { viewModel.deletePreset(it) },
                         onMoveBlock = { idx, delta -> viewModel.movePromptBlock(idx, delta) },
                         onToggleBlock = { viewModel.togglePromptBlock(it) },
                         onUpdateBlockContent = { id, title, content, role ->
                             viewModel.updatePromptBlockContent(id, title, content, role)
                         },
+                        onDeleteBlock = { viewModel.deletePromptBlock(it) },
                         onAddCustomBlock = { title, content, role ->
                             viewModel.addCustomPromptBlock(title, content, role)
                         },

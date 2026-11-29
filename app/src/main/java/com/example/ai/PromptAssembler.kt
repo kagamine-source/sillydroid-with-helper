@@ -107,13 +107,21 @@ object PromptAssembler {
 
         // 2. Assemble blocks in the exact order defined by the user's active PromptPreset
         val turns = mutableListOf<AssembledChatTurn>()
+        val emittedSingletons = HashSet<PromptBlockType>()
+        var charSysOverrideApplied = false
+        var charPhiApplied = false
 
         for (block in preset.promptBlocks) {
             if (!block.enabled) continue
 
             when (block.type) {
                 PromptBlockType.MAIN_SYSTEM -> {
-                    val sysText = character.systemPromptOverride.ifBlank { block.content }
+                    val sysText = if (!charSysOverrideApplied && character.systemPromptOverride.isNotBlank()) {
+                        charSysOverrideApplied = true
+                        character.systemPromptOverride
+                    } else {
+                        block.content
+                    }
                     if (sysText.isNotBlank()) {
                         turns.add(
                             AssembledChatTurn(
@@ -125,6 +133,7 @@ object PromptAssembler {
                     }
                 }
                 PromptBlockType.WORLD_INFO_BEFORE -> {
+                    if (!emittedSingletons.add(PromptBlockType.WORLD_INFO_BEFORE)) continue
                     if (wiBefore.isNotEmpty()) {
                         val combined = wiBefore.joinToString("\n\n") { replaceMacros(it.content) }
                         turns.add(
@@ -137,6 +146,7 @@ object PromptAssembler {
                     }
                 }
                 PromptBlockType.CHAR_DEFINITIONS -> {
+                    if (!emittedSingletons.add(PromptBlockType.CHAR_DEFINITIONS)) continue
                     val sb = StringBuilder()
                     sb.appendLine("[Character Profile: $charName]")
                     if (character.description.isNotBlank()) {
@@ -157,6 +167,7 @@ object PromptAssembler {
                     )
                 }
                 PromptBlockType.WORLD_INFO_AFTER -> {
+                    if (!emittedSingletons.add(PromptBlockType.WORLD_INFO_AFTER)) continue
                     if (wiAfter.isNotEmpty()) {
                         val combined = wiAfter.joinToString("\n\n") { replaceMacros(it.content) }
                         turns.add(
@@ -169,6 +180,7 @@ object PromptAssembler {
                     }
                 }
                 PromptBlockType.USER_PERSONA -> {
+                    if (!emittedSingletons.add(PromptBlockType.USER_PERSONA)) continue
                     if (persona.description.isNotBlank()) {
                         turns.add(
                             AssembledChatTurn(
@@ -180,6 +192,7 @@ object PromptAssembler {
                     }
                 }
                 PromptBlockType.EXAMPLES_DIALOGUE -> {
+                    if (!emittedSingletons.add(PromptBlockType.EXAMPLES_DIALOGUE)) continue
                     if (character.mesExample.isNotBlank()) {
                         turns.add(
                             AssembledChatTurn(
@@ -191,6 +204,7 @@ object PromptAssembler {
                     }
                 }
                 PromptBlockType.AUTHORS_NOTE -> {
+                    if (!emittedSingletons.add(PromptBlockType.AUTHORS_NOTE)) continue
                     val anText = buildString {
                         if (wiAnTop.isNotEmpty()) {
                             appendLine(wiAnTop.joinToString("\n") { replaceMacros(it.content) })
@@ -210,6 +224,7 @@ object PromptAssembler {
                     }
                 }
                 PromptBlockType.CHAT_HISTORY -> {
+                    if (!emittedSingletons.add(PromptBlockType.CHAT_HISTORY)) continue
                     // Auto-inject visible non-$ variables right before chat history if enabled
                     if (autoInjectVariables && visibleVarsText.isNotBlank() && !presetAlreadyReferencesVars) {
                         turns.add(
@@ -288,7 +303,8 @@ object PromptAssembler {
                         if (block.content.isNotBlank()) {
                             appendLine(replaceMacros(block.content))
                         }
-                        if (character.postHistoryInstructions.isNotBlank()) {
+                        if (!charPhiApplied && character.postHistoryInstructions.isNotBlank()) {
+                            charPhiApplied = true
                             append("[Character Style Note: ${replaceMacros(character.postHistoryInstructions)}]")
                         }
                     }.trim()
