@@ -1,0 +1,20 @@
+<resources>
+    <string name="app_name">SillyDroid</string>
+    <string name="stage_mode_vn">视觉小说舞台</string>
+    <string name="stage_mode_chat">时间线列表</string>
+    <string name="menu_characters">角色卡</string>
+    <string name="menu_world_info">世界书</string>
+    <string name="menu_presets">预设与调参</string>
+    <string name="menu_api_persona">引擎与人设</string>
+    <string name="menu_backlog">历史回顾</string>
+    <string name="menu_author_note">作者注释</string>
+    <string name="action_send">发送</string>
+    <string name="action_impersonate">帮我续写</string>
+    <string name="action_regenerate">重新生成</string>
+    <string name="action_edit_message">编辑台词</string>
+    <string name="action_import_png">导入 PNG 角色卡</string>
+    <string name="action_import_json">导入 JSON</string>
+    <string name="action_export_png">导出 PNG 角色卡</string>
+    <string name="action_export_json">导出 JSON 备份</string>
+    <string name="placeholder_input">输入台词或 *动作神态描写*…</string>
+</resources>
