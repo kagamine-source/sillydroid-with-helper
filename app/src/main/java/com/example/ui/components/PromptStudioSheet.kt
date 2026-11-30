@@ -513,26 +513,84 @@ private fun SamplerSlidersPanel(
             }
         )
 
-        SamplerSliderCard(
-            title = "Max Response Tokens (单次回复长度上限)",
-            valueLabel = "${maxResponse.toInt()} tokens",
-            subtitle = "控制角色每次回复的篇幅长短",
-            value = maxResponse,
-            valueRange = 128f..2048f,
-            onValueChange = {
-                maxResponse = it
-                sync()
+        GeometricSurface(
+            backgroundColor = StageElevatedCard,
+            borderColor = DialogueBorderGlow,
+            shape = RoundedCornerShape(12.dp),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                val currentMaxResp = maxResponse.toInt()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Max Response Tokens (单次回复上限)", style = MaterialTheme.typography.titleSmall, color = TextPrimarySnow)
+                    Text(
+                        text = if (currentMaxResp <= 0) "不限制" else "$currentMaxResp tokens",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = TextPrimarySnow,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Text(
+                    text = "思考模型会将思维链与正文一起计入上限；设为「不限制」或 ≥4096 可避免输出截断",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondaryMist
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        0 to "不限制",
+                        2048 to "2048",
+                        4096 to "4096",
+                        8192 to "8192",
+                        16384 to "16384",
+                        32768 to "32768"
+                    ).forEach { (tok, label) ->
+                        FilterChip(
+                            selected = currentMaxResp == tok,
+                            onClick = {
+                                maxResponse = tok.toFloat()
+                                sync()
+                            },
+                            label = { Text(label, fontSize = 11.5.sp) }
+                        )
+                    }
+                }
+                Slider(
+                    value = maxResponse.coerceIn(0f, 32768f),
+                    onValueChange = {
+                        // Snap to 128-token increments; values below 128 map cleanly to 0 (unlimited)
+                        val snapped = if (it < 128f) 0f else ((it / 128f).toInt() * 128).toFloat()
+                        maxResponse = snapped
+                        sync()
+                    },
+                    valueRange = 0f..32768f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = TextPrimarySnow,
+                        activeTrackColor = TextPrimarySnow,
+                        inactiveTrackColor = DialogueBorderGlow
+                    )
+                )
             }
-        )
+        }
 
         SamplerSliderCard(
             title = "Max Context (最大上下文容量)",
             valueLabel = "${maxContext.toInt()} tokens",
             subtitle = "发送给模型的历史记录与世界书总预算",
-            value = maxContext,
-            valueRange = 2048f..32768f,
+            value = maxContext.coerceIn(2048f, 131072f),
+            valueRange = 2048f..131072f,
             onValueChange = {
-                maxContext = it
+                maxContext = ((it / 1024f).toInt() * 1024).coerceAtLeast(2048).toFloat()
                 sync()
             }
         )

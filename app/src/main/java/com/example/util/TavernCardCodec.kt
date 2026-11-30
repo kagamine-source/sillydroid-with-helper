@@ -442,6 +442,20 @@ object TavernCardCodec {
             else -> 1.08
         }
 
+        val rawMaxResponse = when {
+            obj.has("openai_max_tokens") -> obj.optInt("openai_max_tokens", 4096)
+            obj.has("max_completion_tokens") -> obj.optInt("max_completion_tokens", 4096)
+            obj.has("max_tokens") -> obj.optInt("max_tokens", 4096)
+            else -> 4096
+        }
+        val safeMaxResponse = if (rawMaxResponse <= 0) 0 else rawMaxResponse.coerceIn(64, 65536)
+
+        val rawMaxContext = when {
+            obj.has("openai_max_context") -> obj.optInt("openai_max_context", 16384)
+            obj.has("max_context") -> obj.optInt("max_context", 16384)
+            else -> 16384
+        }
+
         return PromptPresetEntity(
             id = "preset_${System.currentTimeMillis()}",
             name = resolvedName,
@@ -450,8 +464,8 @@ object TavernCardCodec {
             temperature = obj.optDouble("temperature", 0.92).toFloat().coerceIn(0.1f, 2.0f),
             topP = obj.optDouble("top_p", 0.95).toFloat().coerceIn(0.1f, 1.0f),
             topK = obj.optInt("top_k", 40).coerceIn(1, 200),
-            maxContextTokens = obj.optInt("openai_max_context", 8192).coerceIn(1024, 65536),
-            maxResponseTokens = obj.optInt("openai_max_tokens", 600).coerceIn(64, 4096),
+            maxContextTokens = rawMaxContext.coerceIn(1024, 262144),
+            maxResponseTokens = safeMaxResponse,
             repetitionPenalty = repPenalty.toFloat().coerceIn(1.0f, 2.0f),
             wiScanDepth = obj.optInt("wi_scan_depth", 5).coerceIn(1, 20),
             authorsNote = obj.optString("authors_note", ""),

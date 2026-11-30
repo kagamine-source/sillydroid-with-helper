@@ -322,4 +322,28 @@ class TavernHelperEnginesTest {
         val reimported = com.example.util.TavernCardCodec.parsePresetJson(reexported)
         assertEquals(parsed.promptBlocksJson, reimported.promptBlocksJson)
     }
+
+    @Test
+    fun nestedInlineHtmlWidgetIsNotTruncatedAtInnerDiv() {
+        val nested = "前文\n<style>.box{color:#fff}</style><div class=\"outer\"><div class=\"hp\">HP:100</div><div class=\"mp\">MP:80</div></div>\n后文"
+        val segments = FrontendBlockParser.parse(nested)
+        assertEquals(3, segments.size)
+        val widget = segments[1] as DialogueSegment.HtmlWidget
+        assertTrue(widget.html.contains("HP:100"))
+        assertTrue(widget.html.contains("MP:80"))
+        assertTrue(widget.html.endsWith("</div>"))
+        assertEquals("后文", (segments[2] as DialogueSegment.PlainText).text)
+    }
+
+    @Test
+    fun presetImportPreservesHighAndUnlimitedMaxResponseTokens() {
+        val highJson = """{"name":"HighTok","openai_max_tokens":16384,"openai_max_context":131072}"""
+        val highParsed = com.example.util.TavernCardCodec.parsePresetJson(highJson)
+        assertEquals(16384, highParsed.maxResponseTokens)
+        assertEquals(131072, highParsed.maxContextTokens)
+
+        val unlimitedJson = """{"name":"UnlimitedTok","openai_max_tokens":0}"""
+        val unlimitedParsed = com.example.util.TavernCardCodec.parsePresetJson(unlimitedJson)
+        assertEquals(0, unlimitedParsed.maxResponseTokens)
+    }
 }

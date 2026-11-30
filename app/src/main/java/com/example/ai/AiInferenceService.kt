@@ -36,9 +36,10 @@ class AiInferenceService {
 
     private val okHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(25, TimeUnit.SECONDS)
-            .readTimeout(120, TimeUnit.SECONDS)
-            .writeTimeout(25, TimeUnit.SECONDS)
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(180, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .callTimeout(0, TimeUnit.SECONDS)
             .build()
     }
 
@@ -57,7 +58,8 @@ class AiInferenceService {
         preset: PromptPresetEntity,
         apiConfig: ApiConnectionConfig,
         isImpersonate: Boolean = false,
-        isContinue: Boolean = false
+        isContinue: Boolean = false,
+        onFinishReason: ((String) -> Unit)? = null
     ): Flow<String> = flow {
         when (apiConfig.engineMode) {
             AiEngineMode.LOCAL_VN_DIRECTOR -> {
@@ -113,10 +115,12 @@ class AiInferenceService {
                     put("messages", messagesArr)
                     put("stream", apiConfig.streamEnabled)
 
-                    if (usesMaxCompletionTokens) {
-                        put("max_completion_tokens", preset.maxResponseTokens)
-                    } else {
-                        put("max_tokens", preset.maxResponseTokens)
+                    if (preset.maxResponseTokens > 0) {
+                        if (usesMaxCompletionTokens) {
+                            put("max_completion_tokens", preset.maxResponseTokens)
+                        } else {
+                            put("max_tokens", preset.maxResponseTokens)
+                        }
                     }
 
                     if (!isStrictOpenAiOSeries) {
@@ -141,30 +145,55 @@ class AiInferenceService {
                     reqBuilder.header("Authorization", "Bearer ${apiConfig.customApiKey.trim()}")
                 }
 
+                val call = okHttpClient.newCall(reqBuilder.build())
                 try {
-                    withTimeout(120_000L) {
-                        okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
-                            if (!response.isSuccessful) {
-                                val errBody = response.body?.string()
-                                throw IllegalStateException(
-                                    UpstreamErrorTranslator.formatHttpError(
-                                        statusCode = response.code,
-                                        rawBody = errBody,
-                                        endpointUrl = endpoint
-                                    )
+                    call.execute().use { response ->
+                        if (!response.isSuccessful) {
+                            val errBody = response.body?.string()
+                            throw IllegalStateException(
+                                UpstreamErrorTranslator.formatHttpError(
+                                    statusCode = response.code,
+                                    rawBody = errBody,
+                                    endpointUrl = endpoint
                                 )
+                            )
+                        }
+
+                        val body = response.body
+                            ?: throw IllegalStateException("【响应为空】上游服务器返回了 200 成功状态，但响应体为空。")
+                        val contentType = response.header("Content-Type").orEmpty()
+                        val source = body.source()
+
+                        // Detect SSE stream even when proxies omit or mislabel Content-Type: text/event-stream
+                        val isEventStream = if (!apiConfig.streamEnabled) {
+                            false
+                        } else if (contentType.contains("event-stream", ignoreCase = true)) {
+                            true
+                        } else if (contentType.contains("application/json", ignoreCase = true)) {
+                            false
+                        } else {
+                            val peeked = source.peek()
+                            var firstNonWs: Char? = null
+                            var inspected = 0
+                            while (inspected < 128 && !peeked.exhausted()) {
+                                val b = peeked.readByte().toInt().toChar()
+                                inspected++
+                                if (!b.isWhitespace()) {
+                                    firstNonWs = b
+                                    break
+                                }
                             }
+                            firstNonWs != '{' && firstNonWs != '['
+                        }
 
-                            val body = response.body
-                                ?: throw IllegalStateException("【响应为空】上游服务器返回了 200 成功状态，但响应体为空。")
-                            val contentType = response.header("Content-Type").orEmpty()
+                        if (isEventStream) {
+                            val reasoningBuf = StringBuilder()
+                            val contentBuf = StringBuilder()
+                            var lastFinishReason = ""
+                            var streamInterrupted = false
 
-                            if (apiConfig.streamEnabled && contentType.contains("event-stream", ignoreCase = true)) {
-                                val source = body.source()
-                                val reasoningBuf = StringBuilder()
-                                val contentBuf = StringBuilder()
-
-                                while (!source.exhausted()) {
+                            try {
+                                while (true) {
                                     val line = source.readUtf8Line() ?: break
                                     val trimmed = line.trim()
                                     if (trimmed.startsWith("data:")) {
@@ -185,6 +214,10 @@ class AiInferenceService {
                                                 val choices = json.optJSONArray("choices")
                                                 if (choices != null && choices.length() > 0) {
                                                     val first = choices.getJSONObject(0)
+                                                    val fr = extractOptionalString(first, "finish_reason")
+                                                    if (fr.isNotEmpty()) {
+                                                        lastFinishReason = fr
+                                                    }
                                                     val delta = first.optJSONObject("delta")
                                                         ?: first.optJSONObject("message")
                                                     val (rDelta, cDelta) = extractReasoningAndContent(delta)
@@ -216,46 +249,67 @@ class AiInferenceService {
                                         }
                                     }
                                 }
+                            } catch (e: CancellationException) {
+                                call.cancel()
+                                throw e
+                            } catch (ioe: java.io.IOException) {
+                                // Preserve already-received output instead of discarding on abrupt mid-stream EOF
+                                if (contentBuf.isNotEmpty() || reasoningBuf.isNotEmpty()) {
+                                    streamInterrupted = true
+                                } else {
+                                    throw ioe
+                                }
+                            }
 
-                                val finalOutput = combineReasoningAndContent(
-                                    reasoning = reasoningBuf.toString(),
-                                    content = contentBuf.toString(),
-                                    finished = true
+                            val finalOutput = combineReasoningAndContent(
+                                reasoning = reasoningBuf.toString(),
+                                content = contentBuf.toString(),
+                                finished = true
+                            )
+                            if (finalOutput.isBlank()) {
+                                throw IllegalStateException("【空响应】上游流式接口正常结束，但未返回任何文本内容（请检查模型是否触发安全策略或 max_tokens 过小）。")
+                            }
+                            emit(finalOutput)
+                            if (streamInterrupted) {
+                                onFinishReason?.invoke("stream_interrupted")
+                            } else if (lastFinishReason.isNotEmpty()) {
+                                onFinishReason?.invoke(lastFinishReason)
+                            }
+                        } else {
+                            val rawJson = source.readUtf8()
+                            val json = try {
+                                JSONObject(rawJson)
+                            } catch (_: Exception) {
+                                throw IllegalStateException(
+                                    "【响应解析失败】上游未返回标准 JSON 数据，请检查 Base URL 是否指向 OpenAI 兼容端点。\n原始内容：${rawJson.take(180)}"
                                 )
-                                if (finalOutput.isBlank()) {
-                                    throw IllegalStateException("【空响应】上游流式接口正常结束，但未返回任何文本内容（请检查模型是否触发安全策略或 max_tokens 过小）。")
-                                }
-                                emit(finalOutput)
-                            } else {
-                                val rawJson = body.string()
-                                val json = try {
-                                    JSONObject(rawJson)
-                                } catch (_: Exception) {
-                                    throw IllegalStateException(
-                                        "【响应解析失败】上游未返回标准 JSON 数据，请检查 Base URL 是否指向 OpenAI 兼容端点。\n原始内容：${rawJson.take(180)}"
+                            }
+                            if (json.has("error") && !json.has("choices")) {
+                                throw IllegalStateException(
+                                    UpstreamErrorTranslator.formatHttpError(
+                                        statusCode = response.code,
+                                        rawBody = rawJson,
+                                        endpointUrl = endpoint
                                     )
-                                }
-                                if (json.has("error") && !json.has("choices")) {
-                                    throw IllegalStateException(
-                                        UpstreamErrorTranslator.formatHttpError(
-                                            statusCode = response.code,
-                                            rawBody = rawJson,
-                                            endpointUrl = endpoint
-                                        )
-                                    )
-                                }
-                                val choices = json.optJSONArray("choices")
-                                val messageObj = choices?.optJSONObject(0)?.optJSONObject("message")
-                                val (reasoning, content) = extractReasoningAndContent(messageObj)
-                                val combined = combineReasoningAndContent(reasoning, content, finished = true)
-                                if (combined.isBlank()) {
-                                    throw IllegalStateException("【响应缺少正文】接口响应中未包含 choices[0].message.content，请检查上游模型兼容性。")
-                                }
-                                emit(combined)
+                                )
+                            }
+                            val choices = json.optJSONArray("choices")
+                            val firstChoice = choices?.optJSONObject(0)
+                            val finishReason = extractOptionalString(firstChoice, "finish_reason")
+                            val messageObj = firstChoice?.optJSONObject("message")
+                            val (reasoning, content) = extractReasoningAndContent(messageObj)
+                            val combined = combineReasoningAndContent(reasoning, content, finished = true)
+                            if (combined.isBlank()) {
+                                throw IllegalStateException("【响应缺少正文】接口响应中未包含 choices[0].message.content，请检查上游模型兼容性。")
+                            }
+                            emit(combined)
+                            if (finishReason.isNotEmpty()) {
+                                onFinishReason?.invoke(finishReason)
                             }
                         }
                     }
                 } catch (e: CancellationException) {
+                    call.cancel()
                     throw e
                 } catch (e: Exception) {
                     throw IllegalStateException(UpstreamErrorTranslator.formatException(e, "调用对话接口"), e)
@@ -496,6 +550,13 @@ class AiInferenceService {
                         }
                     }
                 }
+            }
+        }
+
+        if (contentSb.isEmpty() && !obj.has("content")) {
+            val fallbackText = extractOptionalString(obj, "text")
+            if (fallbackText.isNotEmpty()) {
+                contentSb.append(fallbackText)
             }
         }
 

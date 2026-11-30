@@ -51,6 +51,7 @@ import com.example.util.VariableMutation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -59,6 +60,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 
@@ -274,6 +276,7 @@ class TavernViewModel(application: Application) : AndroidViewModel(application) 
 
         viewModelScope.launch {
             repository.ensureSeedDataLoaded()
+            upgradeLegacyTinyTokenDefaultsIfNeeded()
             syncActiveCharacterAndSession()
             runRuntimeEnvironmentCheck()
         }
@@ -332,6 +335,25 @@ class TavernViewModel(application: Application) : AndroidViewModel(application) 
             prefs.edit().putString("active_char_id", targetChar.id).apply()
         }
         syncActiveSessionForCharacter(targetChar)
+    }
+
+    /**
+     * One-time upgrade for existing installations where the built-in starter preset
+     * still has the legacy tiny 650/600 token response limit that truncated long/thinking replies.
+     */
+    private suspend fun upgradeLegacyTinyTokenDefaultsIfNeeded() {
+        if (prefs.getBoolean("migrated_max_tokens_v2", false)) return
+        val all = repository.getAllPresetsOnce()
+        val starter = all.find { it.id == "preset_vn_immersive" }
+        if (starter != null && (starter.maxResponseTokens == 650 || starter.maxResponseTokens == 600)) {
+            repository.upsertPreset(
+                starter.copy(
+                    maxResponseTokens = 4096,
+                    maxContextTokens = starter.maxContextTokens.coerceAtLeast(16384)
+                )
+            )
+        }
+        prefs.edit().putBoolean("migrated_max_tokens_v2", true).apply()
     }
 
     private suspend fun syncActiveSessionForCharacter(character: CharacterCardEntity) {
@@ -800,6 +822,7 @@ class TavernViewModel(application: Application) : AndroidViewModel(application) 
             )
 
             var appendedChunk = ""
+            var finishReasonNotice: String? = null
             try {
                 aiService.streamCompletion(
                     assembled = assembled,
@@ -808,7 +831,8 @@ class TavernViewModel(application: Application) : AndroidViewModel(application) 
                     preset = preset,
                     apiConfig = _apiConfig.value,
                     isImpersonate = false,
-                    isContinue = true
+                    isContinue = true,
+                    onFinishReason = { reason -> finishReasonNotice = reason }
                 ).collect { accumulated ->
                     appendedChunk = accumulated
                     val cleanChunk = ReasoningTextParser.stripThinkingBlocks(accumulated)
@@ -841,11 +865,23 @@ class TavernViewModel(application: Application) : AndroidViewModel(application) 
                         )
                     )
                     _generationState.value = GenerationUiState.Idle
-                    showToast("续写完成，已接续至当前台词")
+                    showToast(buildFinishToastMessage("续写完成，已接续至当前台词", finishReasonNotice) ?: "续写完成，已接续至当前台词")
                 } else {
                     _generationState.value = GenerationUiState.Error("【续写结果为空】模型未返回新的续写内容，请点击重试。")
                 }
             } catch (e: CancellationException) {
+                val partialClean = ReasoningTextParser.stripThinkingBlocks(appendedChunk).trim()
+                if (partialClean.isNotEmpty()) {
+                    withContext(NonCancellable) {
+                        val merged = mergeContinuationText(existingRaw, partialClean)
+                        val mutableSwipes = targetMsg.swipes.toMutableList()
+                        val idx = targetMsg.activeSwipeIndex.coerceIn(0, (mutableSwipes.size - 1).coerceAtLeast(0))
+                        if (mutableSwipes.isEmpty()) mutableSwipes.add(merged) else mutableSwipes[idx] = merged
+                        repository.upsertMessage(
+                            targetMsg.copy(swipesJson = ChatMessageEntity.encodeSwipes(mutableSwipes))
+                        )
+                    }
+                }
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Continue failed", e)
@@ -962,6 +998,7 @@ class TavernViewModel(application: Application) : AndroidViewModel(application) 
         )
 
         var finalReply = ""
+        var finishReasonNotice: String? = null
         try {
             aiService.streamCompletion(
                 assembled = assembled,
@@ -969,7 +1006,8 @@ class TavernViewModel(application: Application) : AndroidViewModel(application) 
                 persona = persona,
                 preset = preset,
                 apiConfig = _apiConfig.value,
-                isImpersonate = false
+                isImpersonate = false,
+                onFinishReason = { reason -> finishReasonNotice = reason }
             ).collect { accumulated ->
                 finalReply = accumulated
                 _generationState.value = GenerationUiState.Streaming(
@@ -981,30 +1019,13 @@ class TavernViewModel(application: Application) : AndroidViewModel(application) 
 
             val cleanedReply = finalReply.trim()
             if (cleanedReply.isNotEmpty()) {
-                if (appendAsSwipeToMessage != null) {
-                    val updatedSwipes = appendAsSwipeToMessage.swipes + cleanedReply
-                    repository.upsertMessage(
-                        appendAsSwipeToMessage.copy(
-                            swipesJson = ChatMessageEntity.encodeSwipes(updatedSwipes),
-                            activeSwipeIndex = updatedSwipes.size - 1,
-                            triggeredWorldInfoCsv = triggeredTitles.joinToString("|")
-                        )
-                    )
-                } else {
-                    repository.upsertMessage(
-                        ChatMessageEntity(
-                            id = "msg_ai_${System.currentTimeMillis()}",
-                            characterId = char.id,
-                            sessionId = sessionId,
-                            isUser = false,
-                            speakerName = char.name,
-                            swipesJson = ChatMessageEntity.encodeSwipes(listOf(cleanedReply)),
-                            activeSwipeIndex = 0,
-                            triggeredWorldInfoCsv = triggeredTitles.joinToString("|"),
-                            timestamp = System.currentTimeMillis()
-                        )
-                    )
-                }
+                persistGeneratedReply(
+                    cleanedReply = cleanedReply,
+                    appendAsSwipeToMessage = appendAsSwipeToMessage,
+                    char = char,
+                    sessionId = sessionId,
+                    triggeredTitles = triggeredTitles
+                )
                 // Parse and persist any inline variable updates emitted by the reply
                 val replyMutations = TavernVariableMacroEngine.extractMutations(
                     ReasoningTextParser.stripThinkingBlocks(cleanedReply)
@@ -1013,17 +1034,76 @@ class TavernViewModel(application: Application) : AndroidViewModel(application) 
                     applyVariableMutationsInternal(replyMutations, char.id, sessionId)
                 }
                 _generationState.value = GenerationUiState.Idle
+                val toastMsg = buildFinishToastMessage(defaultMsg = null, finishReason = finishReasonNotice)
+                if (toastMsg != null) {
+                    showToast(toastMsg)
+                }
                 maybeTriggerAutoSummary(char, sessionId)
             } else {
                 _generationState.value = GenerationUiState.Error("【空响应】模型返回了空白内容，请点击重试或检查上游模型状态。")
             }
         } catch (e: CancellationException) {
+            val partial = finalReply.trim()
+            if (partial.isNotEmpty() && partial != "…") {
+                withContext(NonCancellable) {
+                    persistGeneratedReply(
+                        cleanedReply = partial,
+                        appendAsSwipeToMessage = appendAsSwipeToMessage,
+                        char = char,
+                        sessionId = sessionId,
+                        triggeredTitles = triggeredTitles
+                    )
+                }
+                showToast("已停止生成并保留当前已输出内容")
+            }
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "AI generation failed", e)
             _generationState.value = GenerationUiState.Error(
                 UpstreamErrorTranslator.formatException(e, "对话生成")
             )
+        }
+    }
+
+    private suspend fun persistGeneratedReply(
+        cleanedReply: String,
+        appendAsSwipeToMessage: ChatMessageEntity?,
+        char: CharacterCardEntity,
+        sessionId: String,
+        triggeredTitles: List<String>
+    ) {
+        if (appendAsSwipeToMessage != null) {
+            val updatedSwipes = appendAsSwipeToMessage.swipes + cleanedReply
+            repository.upsertMessage(
+                appendAsSwipeToMessage.copy(
+                    swipesJson = ChatMessageEntity.encodeSwipes(updatedSwipes),
+                    activeSwipeIndex = updatedSwipes.size - 1,
+                    triggeredWorldInfoCsv = triggeredTitles.joinToString("|")
+                )
+            )
+        } else {
+            repository.upsertMessage(
+                ChatMessageEntity(
+                    id = "msg_ai_${System.currentTimeMillis()}",
+                    characterId = char.id,
+                    sessionId = sessionId,
+                    isUser = false,
+                    speakerName = char.name,
+                    swipesJson = ChatMessageEntity.encodeSwipes(listOf(cleanedReply)),
+                    activeSwipeIndex = 0,
+                    triggeredWorldInfoCsv = triggeredTitles.joinToString("|"),
+                    timestamp = System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    private fun buildFinishToastMessage(defaultMsg: String?, finishReason: String?): String? {
+        return when (finishReason?.trim()?.lowercase()) {
+            "length", "max_tokens" -> "输出已达单次 Token 上限，可点「续写」继续或在「预设」中调高/设为不限制"
+            "stream_interrupted" -> "流式连接中途断开，已保留已生成内容，可点击「续写」补全"
+            "content_filter", "safety" -> "上游安全策略提前中止了输出，已保留当前已生成内容"
+            else -> defaultMsg
         }
     }
 
@@ -1954,7 +2034,7 @@ class TavernViewModel(application: Application) : AndroidViewModel(application) 
                     assembled = summaryAssembled,
                     character = char,
                     persona = persona,
-                    preset = preset.copy(maxResponseTokens = 450, temperature = 0.45f),
+                    preset = preset.copy(maxResponseTokens = 2048, temperature = 0.45f),
                     apiConfig = effectiveApiCfg,
                     isImpersonate = false,
                     isContinue = false

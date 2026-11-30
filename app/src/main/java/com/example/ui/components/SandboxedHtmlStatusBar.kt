@@ -216,7 +216,7 @@ fun SandboxedHtmlStatusBar(
                     SandboxedWebViewBody(
                         documentHtml = wrappedDocument,
                         heightDp = widgetHeightDp,
-                        onHeightChange = { h -> widgetHeightDp = h.coerceIn(56, 520) },
+                        onHeightChange = { h -> widgetHeightDp = h.coerceIn(56, 960) },
                         onSendAction = { latestOnSend(it) },
                         onSetVariable = { scope, k, v -> latestOnSetVar(scope, k, v) }
                     )
@@ -273,7 +273,7 @@ private fun SandboxedWebViewBody(
             runCatching {
                 WebView(context).apply {
                     setBackgroundColor(AndroidColor.TRANSPARENT)
-                    isVerticalScrollBarEnabled = false
+                    isVerticalScrollBarEnabled = true
                     isHorizontalScrollBarEnabled = false
                     settings.apply {
                         javaScriptEnabled = true
@@ -351,7 +351,7 @@ private class SillyHelperJsBridge(
     @JavascriptInterface
     fun reportHeight(cssPixels: Int) {
         if (cssPixels <= 0) return
-        val clamped = cssPixels.coerceIn(56, 520)
+        val clamped = cssPixels.coerceIn(56, 960)
         mainHandler.post { onHeightReport(clamped) }
     }
 

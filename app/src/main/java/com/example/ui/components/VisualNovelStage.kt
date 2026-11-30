@@ -1391,7 +1391,7 @@ private fun VnGalgameDialogueBox(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 90.dp, max = 220.dp)
+                        .heightIn(min = 100.dp, max = 340.dp)
                         .verticalScroll(scrollState)
                 ) {
                     CollapsibleReasoningDialogue(

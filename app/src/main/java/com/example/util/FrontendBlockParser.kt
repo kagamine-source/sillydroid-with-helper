@@ -21,8 +21,8 @@ object FrontendBlockParser {
         RegexOption.IGNORE_CASE
     )
 
-    private val INLINE_STYLED_CARD_REGEX = Regex(
-        """(<style\b[\s\S]*?</style>\s*<(?:div|section|article|table|details|main|aside)\b[\s\S]*?</(?:div|section|article|table|details|main|aside)>)""",
+    private val INLINE_STYLE_START_REGEX = Regex(
+        """<style\b[\s\S]*?</style>\s*<(div|section|article|table|details|main|aside)\b""",
         RegexOption.IGNORE_CASE
     )
 
@@ -30,7 +30,7 @@ object FrontendBlockParser {
         if (text.isBlank()) return false
         return FENCED_HTML_REGEX.containsMatchIn(text) ||
             FULL_DOC_HTML_REGEX.containsMatchIn(text) ||
-            INLINE_STYLED_CARD_REGEX.containsMatchIn(text)
+            INLINE_STYLE_START_REGEX.containsMatchIn(text)
     }
 
     fun parse(text: String): List<DialogueSegment> {
@@ -106,15 +106,7 @@ object FrontendBlockParser {
                 )
             )
         }
-        INLINE_STYLED_CARD_REGEX.findAll(text).forEach { m ->
-            candidates.add(
-                WidgetMatch(
-                    range = m.range,
-                    html = m.groupValues[1],
-                    raw = m.value
-                )
-            )
-        }
+        findBalancedInlineStyledCards(text).forEach { candidates.add(it) }
 
         val sorted = candidates.sortedWith(
             compareBy<WidgetMatch> { it.range.first }.thenByDescending { it.range.last - it.range.first }
@@ -129,5 +121,56 @@ object FrontendBlockParser {
             }
         }
         return accepted
+    }
+
+    /**
+     * Matches `<style>...</style><tag>...</tag>` while tracking nested opening/closing tags
+     * of the same tag name so complex multi-nested status bars are never truncated early.
+     */
+    private fun findBalancedInlineStyledCards(text: String): List<WidgetMatch> {
+        val results = mutableListOf<WidgetMatch>()
+        var searchFrom = 0
+        while (searchFrom < text.length) {
+            val startMatch = INLINE_STYLE_START_REGEX.find(text, searchFrom) ?: break
+            val tagName = startMatch.groupValues[1]
+            val blockStart = startMatch.range.first
+            val rootTagOpenPos = text.lastIndexOf("<$tagName", startMatch.range.last, ignoreCase = true)
+            if (rootTagOpenPos < blockStart) {
+                searchFrom = startMatch.range.last + 1
+                continue
+            }
+
+            val tagRegex = Regex("""<(/?)$tagName(?:\s[^>]*)?>""", RegexOption.IGNORE_CASE)
+            var depth = 0
+            var endExclusive = -1
+            for (tm in tagRegex.findAll(text, rootTagOpenPos)) {
+                val isClosing = tm.groupValues[1] == "/"
+                val isSelfClosing = tm.value.endsWith("/>")
+                if (!isClosing && !isSelfClosing) {
+                    depth++
+                } else if (isClosing) {
+                    depth--
+                    if (depth == 0) {
+                        endExclusive = tm.range.last + 1
+                        break
+                    }
+                }
+            }
+
+            if (endExclusive > blockStart) {
+                val fullBlock = text.substring(blockStart, endExclusive)
+                results.add(
+                    WidgetMatch(
+                        range = blockStart until endExclusive,
+                        html = fullBlock,
+                        raw = fullBlock
+                    )
+                )
+                searchFrom = endExclusive
+            } else {
+                searchFrom = startMatch.range.last + 1
+            }
+        }
+        return results
     }
 }
